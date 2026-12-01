@@ -1,4 +1,4 @@
-const express = require('express');
+server_js_code = """const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const { Pool } = require('pg');
@@ -7,6 +7,9 @@ const bcrypt = require('bcryptjs');
 const path = require('path');
 const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
+
+// Enforce Central Time (America/Chicago) across Node runtime
+process.env.TZ = process.env.TZ || 'America/Chicago';
 
 const app = express();
 const server = http.createServer(app);
@@ -20,9 +23,42 @@ const pool = new Pool({
   ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false
 });
 
+// Ensure each PostgreSQL session uses Central Time
+pool.on('connect', (client) => {
+  client.query("SET TIME ZONE 'America/Chicago'").catch((err) => {
+    console.error('[PG Timezone Error]:', err.message);
+  });
+});
+
+// Convert a date or timestamp to end-of-day (23:59:59) in America/Chicago
+function parseCentralEndOfDay(expInput) {
+  if (!expInput) {
+    return new Date('2026-12-31T23:59:59-06:00');
+  }
+
+  const raw = String(expInput).trim();
+  const dateOnlyMatch = raw.match(/^(\\d{4}-\\d{2}-\\d{2})/);
+  const datePart = dateOnlyMatch ? dateOnlyMatch[1] : null;
+
+  if (!datePart) {
+    const parsed = new Date(raw);
+    return isNaN(parsed.getTime()) ? new Date('2026-12-31T23:59:59-06:00') : parsed;
+  }
+
+  const probe = new Date(`${datePart}T12:00:00Z`);
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Chicago',
+    timeZoneName: 'short'
+  }).formatToParts(probe);
+  const tzAbbr = parts.find((p) => p.type === 'timeZoneName')?.value;
+  const offset = tzAbbr === 'CDT' ? '-05:00' : '-06:00';
+
+  return new Date(`${datePart}T23:59:59${offset}`);
+}
+
 // Security HTTP headers
 app.use(helmet({
-  contentSecurityPolicy: false, // Keep false if loading external assets like Socket.io / Google Fonts easily
+  contentSecurityPolicy: false,
 }));
 
 app.use(express.json());
@@ -30,8 +66,8 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // Rate limiter for login to prevent brute-force password attacks
 const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 10, // Limit each IP to 10 login attempts per window
+  windowMs: 15 * 60 * 1000,
+  max: 10,
   message: { success: false, message: 'Too many login attempts from this IP, please try again after 15 minutes.' }
 });
 
@@ -48,6 +84,8 @@ app.get('/cashier.html', (req, res) => {
 // ==============================================
 async function initDb() {
   try {
+    await pool.query("SET TIME ZONE 'America/Chicago'");
+
     await pool.query(`
       CREATE TABLE IF NOT EXISTS promotions (
           id SERIAL PRIMARY KEY,
@@ -127,8 +165,7 @@ function verifyAdminToken(req, res, next) {
   const token = authHeader.split(' ')[1];
   jwt.verify(token, JWT_SECRET, (err, decoded) => {
     if (err) return res.status(403).json({ success: false, message: 'Invalid or expired token.' });
-    
-    // Strict Role Enforcement
+
     if (decoded.role !== 'admin') {
       return res.status(403).json({ success: false, message: 'Permission denied. Administrator access required.' });
     }
@@ -185,9 +222,9 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
     }
 
     const token = jwt.sign(
-      { id: user.id, username: user.username, role: user.role, location: user.location || 'Research' }, 
-      JWT_SECRET, 
-      { expiresIn: '8h' } // Shorter shift-appropriate window
+      { id: user.id, username: user.username, role: user.role, location: user.location || 'Research' },
+      JWT_SECRET,
+      { expiresIn: '8h' }
     );
     res.json({ success: true, message: 'Login successful!', token });
   } catch (err) {
@@ -305,14 +342,14 @@ app.post('/api/admin/promotions/create', verifyManagerToken, async (req, res) =>
   }
 
   const cleanCode = code.trim().toUpperCase();
-  const expDate = expiresAt ? expiresAt : '2026-12-31 23:59:59';
+  const expDate = parseCentralEndOfDay(expiresAt);
   const promoLocation = location ? location.trim().toLowerCase() : 'all';
 
   try {
     const result = await pool.query(
       `INSERT INTO promotions (code, title, discount_text, location, expires_at, is_active)
        VALUES ($1, $2, $3, $4, $5, true)
-       ON CONFLICT (code) DO UPDATE 
+       ON CONFLICT (code) DO UPDATE
        SET title = $2, discount_text = $3, location = $4, expires_at = $5, is_active = true
        RETURNING *`,
       [cleanCode, title.trim(), discountText.trim(), promoLocation, expDate]
@@ -396,7 +433,7 @@ app.get('/api/coupon-status', async (req, res) => {
 
   try {
     const check = await pool.query(
-      `SELECT redeemed_at FROM redemptions 
+      `SELECT redeemed_at FROM redemptions
        WHERE UPPER(TRIM(coupon_code)) = $1 AND customer_id = $2 AND redeemed_at > NOW() - INTERVAL '24 hours'
        ORDER BY redeemed_at DESC LIMIT 1`,
       [cleanCode, cleanCustomer]
@@ -481,19 +518,19 @@ app.get('/api/wallet/google/:code', async (req, res) => {
             title: offer.title,
             header: offer.discount_text,
             textModulesData: [
-            {
-              header: 'Store Location',
-              body: 'Smoke N Chill — Austin, TX'
-            },
-            {
-              header: 'Expires',
-              body: new Date(offer.expires_at).toLocaleDateString('en-US', { timeZone: 'America/Chicago', month: 'short', day: 'numeric', year: 'numeric' })
-            },
-            {
-              header: 'Terms',
-              body: '1 redemption per customer every 24 hours. No Double Discount.'
-            }
-          ]
+              {
+                header: 'Store Location',
+                body: 'Smoke N Chill — Austin, TX'
+              },
+              {
+                header: 'Expires',
+                body: new Date(offer.expires_at).toLocaleDateString('en-US', { timeZone: 'America/Chicago', month: 'short', day: 'numeric', year: 'numeric' })
+              },
+              {
+                header: 'Terms',
+                body: '1 redemption per customer every 24 hours. No Double Discount.'
+              }
+            ]
           }
         ]
       }
@@ -537,8 +574,8 @@ app.post('/api/redeem', verifyStaffToken, async (req, res) => {
     }
 
     const cooldownCheck = await pool.query(
-      `SELECT redeemed_at FROM redemptions 
-       WHERE UPPER(TRIM(coupon_code)) = $1 AND customer_id = $2 AND redeemed_at > NOW() - INTERVAL '24 hours' 
+      `SELECT redeemed_at FROM redemptions
+       WHERE UPPER(TRIM(coupon_code)) = $1 AND customer_id = $2 AND redeemed_at > NOW() - INTERVAL '24 hours'
        ORDER BY redeemed_at DESC LIMIT 1`,
       [code, customer]
     );
@@ -546,7 +583,7 @@ app.post('/api/redeem', verifyStaffToken, async (req, res) => {
     if (cooldownCheck.rows.length > 0) {
       const lastRedeemed = new Date(cooldownCheck.rows[0].redeemed_at);
       const nextAvailable = new Date(lastRedeemed.getTime() + 24 * 60 * 60 * 1000);
-      
+
       const timeString = nextAvailable.toLocaleTimeString('en-US', {
         timeZone: 'America/Chicago',
         hour: 'numeric',
@@ -561,7 +598,7 @@ app.post('/api/redeem', verifyStaffToken, async (req, res) => {
     }
 
     await pool.query(
-      'INSERT INTO redemptions (coupon_code, customer_id, redeemed_by, location) VALUES ($1, $2, $3, $4)', 
+      'INSERT INTO redemptions (coupon_code, customer_id, redeemed_by, location) VALUES ($1, $2, $3, $4)',
       [code, customer, staffUser, storeLocation]
     );
     const unlocksAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
@@ -609,5 +646,5 @@ app.post('/api/cashier/reset-cooldown', verifyStaffToken, async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`🚀 Smoke N Chill Server running on port ${PORT}`);
+  console.log(`🚀 Smoke N Chill Server running on port ${PORT} (TZ: ${process.env.TZ})`);
 });

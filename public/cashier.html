@@ -419,6 +419,7 @@
     let allUndos = [];
     let html5QrCode = null;
     let isScannerOpen = false;
+    let sessionCheckInterval = null;
 
     document.addEventListener('DOMContentLoaded', () => {
       updateSessionUI();
@@ -427,6 +428,14 @@
       loadShiftManagers();
       loadRedemptionAudit();
       loadUndoHistory();
+
+      // Automatically reset UI if JWT token expires while the page is open
+      sessionCheckInterval = setInterval(() => {
+        const raw = localStorage.getItem('adminToken');
+        if (raw && isTokenExpired(raw)) {
+          handleExpiredSession('loginStatus');
+        }
+      }, 30000);
     });
 
     socket.on('promoStateUpdated', () => {
@@ -439,10 +448,6 @@
       loadRedemptionAudit();
     });
 
-    function getAuthToken() {
-      return localStorage.getItem('adminToken') || '';
-    }
-
     function parseJwt(token) {
       try {
         const base64Url = token.split('.')[1];
@@ -454,6 +459,42 @@
       } catch (e) {
         return null;
       }
+    }
+
+    function isTokenExpired(token) {
+      if (!token) return true;
+      const payload = parseJwt(token);
+      if (!payload || !payload.exp) return false;
+      return payload.exp * 1000 <= Date.now();
+    }
+
+    function getAuthToken() {
+      const token = localStorage.getItem('adminToken') || '';
+      if (!token) return '';
+      if (isTokenExpired(token)) {
+        localStorage.removeItem('adminToken');
+        return '';
+      }
+      return token;
+    }
+
+    function handleExpiredSession(targetStatusId) {
+      localStorage.removeItem('adminToken');
+      const loginForm = document.getElementById('loginForm');
+      if (loginForm) loginForm.reset();
+      updateSessionUI();
+      showStatus('loginStatus', 'Session expired. Please log in again.', false);
+      if (targetStatusId && targetStatusId !== 'loginStatus') {
+        showStatus(targetStatusId, 'Session expired. Please log in again.', false);
+      }
+    }
+
+    function isAuthError(res, data) {
+      if (res && (res.status === 401 || res.status === 403)) return true;
+      if (data && typeof data.message === 'string' && /invalid or expired token|invalid or expired session|token missing/i.test(data.message)) {
+        return true;
+      }
+      return false;
     }
 
     async function closeCameraScanner() {
@@ -525,7 +566,6 @@
       const staffAuditCard = document.getElementById('staffAuditCard');
       const undoAuditCard = document.getElementById('undoAuditCard');
 
-      // Keep camera scanner minimized whenever session state updates
       closeCameraScanner();
 
       if (token) {
@@ -583,7 +623,6 @@
     function handleLogout() {
       localStorage.removeItem('adminToken');
 
-      // Clear username and password inputs on logout
       const loginForm = document.getElementById('loginForm');
       if (loginForm) loginForm.reset();
 
@@ -631,7 +670,10 @@
     async function handleCreateUser(e) {
       e.preventDefault();
       const token = getAuthToken();
-      if (!token) return showStatus('createUserStatus', 'Admin login required.', false);
+      if (!token) {
+        handleExpiredSession('createUserStatus');
+        return;
+      }
 
       const newUsername = document.getElementById('newUsername').value.trim();
       const newPassword = document.getElementById('newPassword').value.trim();
@@ -648,6 +690,11 @@
           body: JSON.stringify({ newUsername, newPassword, role, location })
         });
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('createUserStatus');
+          return;
+        }
 
         showStatus('createUserStatus', data.message, data.success);
         if (data.success) {
@@ -670,6 +717,11 @@
           headers: { 'Authorization': `Bearer ${token}` }
         });
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('loginStatus');
+          return;
+        }
 
         if (!data.success || !data.users) {
           container.innerHTML = '<p style="font-size:0.8rem; color:var(--text-muted);">No staff found.</p>';
@@ -706,7 +758,10 @@
 
     async function deleteShiftManager(username) {
       const token = getAuthToken();
-      if (!token) return alert('Admin authentication required.');
+      if (!token) {
+        handleExpiredSession('loginStatus');
+        return;
+      }
       if (!confirm(`Are you sure you want to delete account "${username}"?`)) return;
 
       try {
@@ -719,6 +774,12 @@
           body: JSON.stringify({ username })
         });
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('loginStatus');
+          return;
+        }
+
         alert(data.message);
         if (data.success) {
           loadShiftManagers();
@@ -746,6 +807,11 @@
           headers: { 'Authorization': `Bearer ${token}` }
         });
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('loginStatus');
+          return;
+        }
 
         allRedemptions = (data.success && data.redemptions) ? data.redemptions : [];
         renderRedemptions();
@@ -870,6 +936,11 @@
         });
         const data = await res.json();
 
+        if (isAuthError(res, data)) {
+          handleExpiredSession('loginStatus');
+          return;
+        }
+
         allUndos = (data.success && data.undos) ? data.undos : [];
         renderUndos();
       } catch (err) {
@@ -977,6 +1048,11 @@
     async function handleRedeem(e) {
       e.preventDefault();
       const token = getAuthToken();
+      if (!token) {
+        handleExpiredSession('redeemStatus');
+        return;
+      }
+
       const input = document.getElementById('couponCode');
       const rawValue = input.value.trim();
 
@@ -992,6 +1068,11 @@
           body: JSON.stringify({ couponCode: rawValue })
         });
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('redeemStatus');
+          return;
+        }
 
         showStatus('redeemStatus', data.message, data.success);
         input.value = '';
@@ -1033,6 +1114,10 @@
     async function handleUndoScan() {
       if (!lastScannedData) return;
       const token = getAuthToken();
+      if (!token) {
+        handleExpiredSession('redeemStatus');
+        return;
+      }
 
       try {
         const res = await fetch('/api/cashier/reset-cooldown', {
@@ -1044,6 +1129,11 @@
           body: JSON.stringify(lastScannedData)
         });
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('redeemStatus');
+          return;
+        }
 
         showStatus('redeemStatus', data.message, data.success);
         document.getElementById('undoContainer').style.display = 'none';
@@ -1061,14 +1151,17 @@
     async function handleCreatePromo(e) {
       e.preventDefault();
       const token = getAuthToken();
-      if (!token) return showStatus('createPromoStatus', 'Manager/Admin login required.', false);
+      if (!token) {
+        handleExpiredSession('createPromoStatus');
+        return;
+      }
 
       const code = document.getElementById('promoCodeInput').value;
       const title = document.getElementById('promoTitleInput').value;
       const discountText = document.getElementById('promoBadgeInput').value;
       const expVal = document.getElementById('promoExpInput').value;
 
-      const expiresAt = expVal ? `${expVal} 23:59:59` : '2026-12-31 23:59:59';
+      const expiresAt = expVal ? `${expVal}T23:59:59` : '2026-12-31T23:59:59';
 
       try {
         const res = await fetch('/api/admin/promotions/create', {
@@ -1081,6 +1174,12 @@
         });
 
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('createPromoStatus');
+          return;
+        }
+
         showStatus('createPromoStatus', data.message, data.success);
 
         if (data.success) {
@@ -1095,7 +1194,10 @@
     async function handlePostAnnouncement(e) {
       e.preventDefault();
       const token = getAuthToken();
-      if (!token) return showStatus('annStatus', 'Admin authentication required.', false);
+      if (!token) {
+        handleExpiredSession('annStatus');
+        return;
+      }
 
       const title = document.getElementById('annTitle').value.trim();
       const message = document.getElementById('annMessage').value.trim();
@@ -1111,6 +1213,11 @@
           body: JSON.stringify({ title, message, type })
         });
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('annStatus');
+          return;
+        }
 
         showStatus('annStatus', data.message, data.success);
         if (data.success) {
@@ -1155,7 +1262,10 @@
 
     async function deleteAnnouncement(id) {
       const token = getAuthToken();
-      if (!token) return alert('Admin authentication required.');
+      if (!token) {
+        handleExpiredSession('loginStatus');
+        return;
+      }
 
       try {
         const res = await fetch('/api/admin/announcements/delete', {
@@ -1167,6 +1277,12 @@
           body: JSON.stringify({ id })
         });
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('loginStatus');
+          return;
+        }
+
         alert(data.message);
         if (data.success) loadAdminAnnouncements();
       } catch (err) {
@@ -1199,7 +1315,6 @@
             const expDate = new Date(expStr);
 
             if (!isNaN(expDate.getTime()) && expDate <= now) {
-              // Automatically delete expired promotion from PostgreSQL
               if (token) {
                 fetch('/api/promotions/delete', {
                   method: 'POST',
@@ -1210,7 +1325,7 @@
                   body: JSON.stringify({ code: promo.code })
                 }).catch(err => console.error('Auto-delete failed:', err));
               }
-              continue; // Skip rendering this expired promo
+              continue;
             }
           }
           activePromotions.push(promo);
@@ -1225,12 +1340,15 @@
           const div = document.createElement('div');
           div.className = 'list-item';
           const isActive = promo.is_active;
+          const expLabel = promo.expires_at
+            ? ` | Exp: ${new Date(promo.expires_at).toLocaleDateString('en-US', { timeZone: 'America/Chicago', month: 'short', day: 'numeric', year: 'numeric' })}`
+            : '';
 
           div.innerHTML = `
             <div>
               <strong style="font-size:0.85rem; color:#fff;">${promo.code}</strong> - ${promo.title}
               <span class="badge ${isActive ? 'badge-active' : 'badge-disabled'}">${isActive ? 'ACTIVE' : 'DISABLED'}</span>
-              <p style="font-size:0.75rem; color:var(--text-muted); margin-top:2px;">${promo.discount_text} | Location: ${promo.location || 'all'}</p>
+              <p style="font-size:0.75rem; color:var(--text-muted); margin-top:2px;">${promo.discount_text} | Location: ${promo.location || 'all'}${expLabel}</p>
             </div>
             ${isCashierOrBetter ? `
               <div style="display: flex; gap: 8px;">
@@ -1248,7 +1366,10 @@
 
     async function togglePromo(code, newState) {
       const token = getAuthToken();
-      if (!token) return alert('Staff login required.');
+      if (!token) {
+        handleExpiredSession('loginStatus');
+        return;
+      }
       try {
         const res = await fetch('/api/promotions/toggle', {
           method: 'POST',
@@ -1259,6 +1380,12 @@
           body: JSON.stringify({ code, is_active: newState })
         });
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('loginStatus');
+          return;
+        }
+
         if (!data.success) alert(data.message);
       } catch (err) {
         alert('Failed to update promotion status.');
@@ -1267,7 +1394,10 @@
 
     async function deletePromo(code) {
       const token = getAuthToken();
-      if (!token) return alert('Staff login required.');
+      if (!token) {
+        handleExpiredSession('loginStatus');
+        return;
+      }
       if (!confirm(`Are you sure you want to delete promotion "${code}"?`)) return;
       try {
         const res = await fetch('/api/promotions/delete', {
@@ -1279,6 +1409,12 @@
           body: JSON.stringify({ code })
         });
         const data = await res.json();
+
+        if (isAuthError(res, data)) {
+          handleExpiredSession('loginStatus');
+          return;
+        }
+
         if (!data.success) alert(data.message);
       } catch (err) {
         alert('Failed to delete promotion.');
